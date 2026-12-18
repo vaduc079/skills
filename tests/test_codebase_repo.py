@@ -84,10 +84,24 @@ class RepoShTestCase(unittest.TestCase):
         git(repo, "commit", "-m", msg)
         return git(repo, "rev-parse", "HEAD").stdout.strip()
 
+    def _assert_in_tmp(self, raw_path: str) -> Path:
+        self.assertTrue(raw_path, "expected non-empty path from repo.sh")
+        resolved = Path(raw_path).resolve()
+        self.assertTrue(
+            resolved.is_relative_to(self.tmp),
+            f"refusing to operate on path outside temp dir: {resolved}",
+        )
+        return resolved
+
     def _clone_main(self, name: str = "app") -> Path:
         res = repo_sh("clone", str(self.remote), str(self.codebases / name), cwd=self.tmp)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        return Path(res.stdout.strip())
+        return self._assert_in_tmp(res.stdout.strip())
+
+    def _worktree(self, repo: Path, branch: str) -> Path:
+        res = repo_sh("worktree", str(repo), branch)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        return self._assert_in_tmp(res.stdout.strip())
 
     def _write_fake_bin(self, name: str, script_body: str) -> Path:
         bin_dir = self.tmp / "fake-bin"
@@ -200,7 +214,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_sync_refuses_on_worktree(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/a").stdout.strip())
+        wt = self._worktree(repo, "feat/a")
         res = repo_sh("sync", str(wt))
         self.assertEqual(res.returncode, 2)
 
@@ -208,9 +222,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_worktree_new_branch_no_track_and_layout(self):
         repo = self._clone_main()
-        res = repo_sh("worktree", str(repo), "feat/login-fix")
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        wt = Path(res.stdout.strip())
+        wt = self._worktree(repo, "feat/login-fix")
         self.assertTrue(wt.is_dir())
         self.assertEqual(wt.parent, self.codebases / "worktrees")
         self.assertIn("app--feat-login-fix--", wt.name)
@@ -230,9 +242,7 @@ class RepoShTestCase(unittest.TestCase):
         remote_sha = self._commit_file(self.seed, "pr.txt", "review\n", "pr commit")
         git(self.seed, "push", "-u", "origin", "review/pr-42")
 
-        res = repo_sh("worktree", str(repo), "review/pr-42")
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        wt = Path(res.stdout.strip())
+        wt = self._worktree(repo, "review/pr-42")
         self.assertEqual(git(wt, "rev-parse", "HEAD").stdout.strip(), remote_sha)
         self.assertEqual(
             git(wt, "config", "--get", "branch.review/pr-42.merge").stdout.strip(),
@@ -246,9 +256,7 @@ class RepoShTestCase(unittest.TestCase):
         latest_sha = self._commit_file(self.seed, "fresh.txt", "fresh\n", "new remote commit")
         git(self.seed, "push", "origin", "main")
 
-        res = repo_sh("worktree", str(repo), "feat/fresh")
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        wt = Path(res.stdout.strip())
+        wt = self._worktree(repo, "feat/fresh")
         self.assertEqual(git(wt, "rev-parse", "HEAD").stdout.strip(), latest_sha)
         self.assertEqual((repo / "README.md").read_text(), "dirty main\n")
 
@@ -256,7 +264,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_preflight_up_to_date_leaves_commits_and_files_untouched(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/ok").stdout.strip())
+        wt = self._worktree(repo, "feat/ok")
         commit_sha = self._commit_file(wt, "ok.txt", "ok\n", "feature commit")
 
         res = repo_sh("preflight", str(wt))
@@ -267,7 +275,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_preflight_behind_fails_then_passes_after_merge(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/behind").stdout.strip())
+        wt = self._worktree(repo, "feat/behind")
         self._commit_file(wt, "feat.txt", "feat\n", "feat commit")
 
         self._commit_file(self.seed, "main.txt", "main\n", "main advances")
@@ -291,9 +299,7 @@ class RepoShTestCase(unittest.TestCase):
         self._commit_file(self.seed, "base.txt", "base1\n", "base 1")
         git(self.seed, "push", "-u", "origin", "base-feature")
 
-        wt_res = repo_sh("worktree", str(repo), "base-feature")
-        self.assertEqual(wt_res.returncode, 0, msg=wt_res.stderr)
-        wt = Path(wt_res.stdout.strip())
+        wt = self._worktree(repo, "base-feature")
         git(wt, "checkout", "-b", "stacked-feature")
         self._commit_file(wt, "stack.txt", "stack\n", "stack 1")
 
@@ -312,7 +318,7 @@ class RepoShTestCase(unittest.TestCase):
         # Create an explicitly shallow clone (--depth 1)
         shallow_repo = self.codebases / "shallow"
         git(self.tmp, "clone", "--depth", "1", str(self.remote), str(shallow_repo))
-        wt = Path(repo_sh("worktree", str(shallow_repo), "feat/shallow").stdout.strip())
+        wt = self._worktree(shallow_repo, "feat/shallow")
         self._commit_file(wt, "s.txt", "s\n", "shallow feat")
 
         # Advance remote main by 3 commits
@@ -326,7 +332,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_preflight_refuses_dirty_worktree(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/dirty").stdout.strip())
+        wt = self._worktree(repo, "feat/dirty")
         (wt / "uncommitted.txt").write_text("wip\n")
 
         res = repo_sh("preflight", str(wt))
@@ -334,7 +340,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_preflight_refuses_on_fetch_failure(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/offline").stdout.strip())
+        wt = self._worktree(repo, "feat/offline")
         git(wt, "remote", "set-url", "origin", str(self.tmp / "does-not-exist.git"))
 
         res = repo_sh("preflight", str(wt))
@@ -347,7 +353,7 @@ class RepoShTestCase(unittest.TestCase):
         self._commit_file(self.seed, "t.txt", "t\n", "temp target")
         git(self.seed, "push", "-u", "origin", "temp-target")
 
-        wt = Path(repo_sh("worktree", str(repo), "feat/vs-temp").stdout.strip())
+        wt = self._worktree(repo, "feat/vs-temp")
         # Populate local origin/temp-target ref
         ok = repo_sh("preflight", str(wt), "temp-target")
         self.assertEqual(ok.returncode, 2)  # behind by 1 commit, ref is now cached locally
@@ -360,7 +366,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_preflight_refuses_invalid_target_name(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/bad-target").stdout.strip())
+        wt = self._worktree(repo, "feat/bad-target")
         res = repo_sh("preflight", str(wt), "bad..branch")
         self.assertEqual(res.returncode, 2)
 
@@ -368,7 +374,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_cleanup_removes_pushed_worktree_and_branch(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/done").stdout.strip())
+        wt = self._worktree(repo, "feat/done")
         self._commit_file(wt, "done.txt", "done\n", "done commit")
         git(wt, "push", "-u", "origin", "HEAD")
 
@@ -382,7 +388,7 @@ class RepoShTestCase(unittest.TestCase):
         repo = self._clone_main()
         self.assertEqual(repo_sh("cleanup", str(repo)).returncode, 2)
 
-        wt = Path(repo_sh("worktree", str(repo), "feat/wip").stdout.strip())
+        wt = self._worktree(repo, "feat/wip")
         (wt / "dirty.txt").write_text("wip\n")
         self.assertEqual(repo_sh("cleanup", str(wt)).returncode, 2)
 
@@ -393,7 +399,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_cleanup_refuses_unpushed_work_after_default_branch_rename(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/unpushed").stdout.strip())
+        wt = self._worktree(repo, "feat/unpushed")
         self._commit_file(wt, "work.txt", "important\n", "unpushed work")
 
         # Remote renames main -> trunk and deletes main
@@ -409,7 +415,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_cleanup_detached_head_worktree(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/det").stdout.strip())
+        wt = self._worktree(repo, "feat/det")
         base_sha = git(wt, "rev-parse", "HEAD").stdout.strip()
         git(wt, "checkout", "--detach", base_sha)
 
@@ -419,14 +425,14 @@ class RepoShTestCase(unittest.TestCase):
         self.assertFalse(wt.exists())
 
         # Detached HEAD with unpushed commit must refuse
-        wt2 = Path(repo_sh("worktree", str(repo), "feat/det2").stdout.strip())
+        wt2 = self._worktree(repo, "feat/det2")
         git(wt2, "checkout", "--detach", base_sha)
         self._commit_file(wt2, "x.txt", "x\n", "unpushed detached")
         self.assertEqual(repo_sh("cleanup", str(wt2)).returncode, 2)
 
     def test_cleanup_squash_merged_github_pr_via_gh(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/squashed").stdout.strip())
+        wt = self._worktree(repo, "feat/squashed")
         sha = self._commit_file(wt, "sq.txt", "squashed\n", "squash commit")
 
         # Point origin URL at a GitHub URL while keeping local pushurl/fetch working via insteadOf
@@ -459,7 +465,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_cleanup_squash_merged_gitlab_mr_via_glab(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/gl-squashed").stdout.strip())
+        wt = self._worktree(repo, "feat/gl-squashed")
         sha = self._commit_file(wt, "gl.txt", "gl\n", "gl squash commit")
 
         gl_url = "git@gitlab.com:group/demo.git"
@@ -482,7 +488,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_status_audits_checkouts_and_worktrees(self):
         repo = self._clone_main("svc-a")
-        wt = Path(repo_sh("worktree", str(repo), "feat/active").stdout.strip())
+        wt = self._worktree(repo, "feat/active")
         (wt / "wip.txt").write_text("wip\n")
 
         # Put main checkout off default and dirty
@@ -538,7 +544,7 @@ class RepoShTestCase(unittest.TestCase):
 
     def test_error_diagnostics_and_refusal_guidance(self):
         repo = self._clone_main()
-        wt = Path(repo_sh("worktree", str(repo), "feat/err").stdout.strip())
+        wt = self._worktree(repo, "feat/err")
 
         # Refusal prints do-not-force guidance and preserves underlying git error on fetch failure
         git(wt, "remote", "set-url", "origin", str(self.tmp / "does-not-exist.git"))
