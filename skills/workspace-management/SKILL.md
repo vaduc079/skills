@@ -1,6 +1,6 @@
 ---
 name: workspace-management
-description: Create or resume a persistent workspace when an investigation needs saved artifacts or cross-session context.
+description: "Create, check, or resume a workspace in `workspace/` before starting or continuing a topic, and keep workspace updated."
 ---
 
 # Workspace Management Skill
@@ -173,6 +173,7 @@ When the user asks to clean up or archive workspaces:
 - Never create workspace files in the root directory or in `codebases/`
 - One workspace per topic — don't create duplicates; reuse and append
 - Keep `context.md` as the workspace index and navigation file
+- Update `context.md` whenever status, decisions, or open items change—including after verifying or committing work
 - Keep detailed findings in separate focused documents, not in `context.md`
 - Every folder has its own `context.md`; a parent links to the child `context.md`, not its pages
 - Archives are read-only — never write to `workspace/archives/`; create a new live workspace instead
