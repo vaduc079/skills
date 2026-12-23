@@ -1,6 +1,6 @@
 ---
 name: workspace-management
-description: Create, resume, update, or archive persistent task workspaces under workspace/. Use when starting or continuing an investigation, plan, or multi-session topic.
+description: Create, check, resume, update, or archive persistent workspaces under workspace/ before starting or continuing a topic.
 ---
 
 # Workspace Management
@@ -27,7 +27,7 @@ workspace/
 
 ## Resuming a Topic
 
-- Search live folders under `workspace/` first; check `workspace/archives/` only if nothing matches.
+- Search live folders under `workspace/` first; check `workspace/archives/` only if nothing matches (`workspace/` is typically gitignored, so list directories directly rather than relying on gitignore-filtered search).
 - Read the root `context.md` first, drill down only into the relevant folders and notes, and briefly recap prior findings for the user.
 - Archives are read-only — never write to `workspace/archives/`. If an archived topic becomes active again, create a new live workspace and link back to the archive for context.
 
