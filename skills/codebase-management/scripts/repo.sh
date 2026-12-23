@@ -5,6 +5,7 @@ set -Eeuo pipefail
 # Exit codes: 0 = ok, 1 = usage/environment error, 2 = refused for safety.
 
 CURRENT_CMD=""
+READ_HINT=""
 
 on_err() {
   local code="$1" line="$2" cmd="$3"
@@ -85,6 +86,9 @@ Refuses (exit 2) when:
   - Current branch or detached HEAD has commits not confirmed on remote.
   - Local default branch has unpushed commits or has diverged from origin.
   - Fetch fails or default branch cannot be determined.
+sync fetches the default branch before checking for local changes or
+unpushed commits. If either blocks the update, use the printed 'git show'
+command to read a file from that branch without changing the checkout.
 
 Example:
   repo.sh sync codebases/my-service
@@ -122,7 +126,8 @@ and prints source/target commits, push status, and ahead/behind counts without m
 
 Refuses (exit 2) when:
   - Worktree has uncommitted or untracked changes.
-  - Source branch is behind target (prints suggested rebase/merge commands to stderr).
+  - Source branch is behind the target. Preflight prints a merge command
+    if the source branch is on origin and a rebase command if it exists only locally.
   - Target branch name is invalid, deleted on origin, or fetch fails (freshness unknown).
 
 Example:
@@ -178,6 +183,7 @@ die_usage() {
 
 refuse() {
   echo "refused: $*" >&2
+  [[ -z "$READ_HINT" ]] || echo "$READ_HINT" >&2
   echo "Do not force or bypass git state; report the affected path and reason to the user." >&2
   exit 2
 }
@@ -322,9 +328,9 @@ is_merged_on_host() {
       command -v gh >/dev/null 2>&1 || return 1
       local oids
       if [[ -n "$branch" ]]; then
-        oids="$(gh pr list --repo "${host}/${repo_path}" --state merged --head "$branch" --json headRefOid --jq '.[].headRefOid' 2>/dev/null)" || return 1
+        oids="$(gh pr list --repo "${host}/${repo_path}" --state merged --head "$branch" --json headRefOid --jq '.[].headRefOid')" || return 1
       else
-        oids="$(gh pr list --repo "${host}/${repo_path}" --state merged --search "$sha" --json headRefOid --jq '.[].headRefOid' 2>/dev/null)" || return 1
+        oids="$(gh pr list --repo "${host}/${repo_path}" --state merged --search "$sha" --json headRefOid --jq '.[].headRefOid')" || return 1
       fi
       printf '%s\n' "$oids" | grep -Fxq "$sha"
       return $?
@@ -338,7 +344,7 @@ is_merged_on_host() {
       else
         endpoint="projects/${encoded_path}/merge_requests?state=merged"
       fi
-      json="$(GITLAB_HOST="$host" glab api "$endpoint" 2>/dev/null)" || return 1
+      json="$(GITLAB_HOST="$host" glab api "$endpoint")" || return 1
       if command -v jq >/dev/null 2>&1; then
         printf '%s' "$json" | jq -r '.[].sha // empty' 2>/dev/null | grep -Fxq "$sha"
         return $?
@@ -450,7 +456,6 @@ cmd_sync() {
   local top
   top="$(require_checkout "$1")"
   is_main_checkout "$top" || refuse "sync must be run on a main checkout, not a worktree: $top"
-  require_clean "$top" "Main checkout"
 
   # Detect remote default branch up front so single-branch clones survive a default-branch rename.
   local remote_default
@@ -473,10 +478,16 @@ cmd_sync() {
       || refuse "Could not determine remote default branch for: $top"
   fi
 
-  if ! git -C "$top" fetch origin "refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
+  if ! git -C "$top" fetch origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
     refuse "Failed to fetch origin/$default_branch for: $top"
   fi
   git -C "$top" remote set-head origin --auto >/dev/null 2>&1 || true
+
+  # Fetch first so git show can read the latest commit even if the checkout is dirty.
+  # Escape paths and branch names with %q because they can contain shell metacharacters.
+  printf -v READ_HINT 'Read a file from the fetched default branch. Replace <path> with its path from the repository root.\n  git -C %q show %q:<path>' \
+    "$top" "origin/$default_branch"
+  require_clean "$top" "Main checkout"
 
   local current_branch head_sha
   current_branch="$(git -C "$top" symbolic-ref --short -q HEAD 2>/dev/null || true)"
@@ -567,7 +578,7 @@ cmd_worktree() {
   done
 
   if [[ "$remote_branch_exists" == true ]]; then
-    if ! git -C "$top" fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" >&2; then
+    if ! git -C "$top" fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >&2; then
       refuse "Failed to fetch remote branch origin/$branch"
     fi
     git -C "$top" worktree add -b "$branch" --no-track "$wt_path" "refs/remotes/origin/$branch" >&2
@@ -578,7 +589,7 @@ cmd_worktree() {
     local default_branch
     default_branch="$(query_remote_default_branch "$top" || resolve_default_branch "$top" || true)"
     [[ -n "$default_branch" ]] || refuse "Could not determine remote default branch for: $top"
-    if ! git -C "$top" fetch origin "refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
+    if ! git -C "$top" fetch origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
       refuse "Failed to fetch origin/$default_branch"
     fi
     # --no-track prevents a bare `git push` from targeting the default branch.
@@ -612,7 +623,7 @@ cmd_preflight() {
   fi
 
   local target_ref="refs/remotes/origin/$target"
-  if ! git -C "$top" fetch origin "refs/heads/${target}:${target_ref}" >&2; then
+  if ! git -C "$top" fetch origin "+refs/heads/${target}:${target_ref}" >&2; then
     refuse "Failed to fetch origin/$target; freshness unknown"
   fi
 
@@ -621,7 +632,7 @@ cmd_preflight() {
   is_shallow="$(git -C "$top" rev-parse --is-shallow-repository 2>/dev/null || echo false)"
   if [[ "$is_shallow" == "true" ]] \
     && ! git -C "$top" merge-base --is-ancestor "$target_ref" HEAD 2>/dev/null; then
-    if ! git -C "$top" fetch --unshallow origin "refs/heads/${target}:${target_ref}" >&2; then
+    if ! git -C "$top" fetch --unshallow origin "+refs/heads/${target}:${target_ref}" >&2; then
       refuse "Failed to unshallow repository; freshness unknown"
     fi
   fi
@@ -636,6 +647,9 @@ cmd_preflight() {
   current_branch="$(git -C "$top" symbolic-ref --short -q HEAD 2>/dev/null || echo "DETACHED")"
 
   local push_status="unknown"
+  # Default to merge because rewriting published commits can require a force-push.
+  # Suggest rebase only when origin confirms the branch is absent.
+  local integrate="merge"
   if [[ "$current_branch" != "DETACHED" ]]; then
     local full_head remote_head_out remote_head_sha
     full_head="$(git -C "$top" rev-parse HEAD)"
@@ -646,6 +660,7 @@ cmd_preflight() {
       else
         push_status="not pushed"
       fi
+      [[ -n "$remote_head_sha" ]] || integrate="rebase"
     fi
   fi
 
@@ -654,10 +669,7 @@ cmd_preflight() {
   echo "Status: $ahead ahead, $behind behind"
 
   if [[ "$behind" -gt 0 ]]; then
-    cat >&2 <<EOF
-Rebase: git -C "$top" fetch origin "$target" && git -C "$top" rebase "origin/$target"
-Merge:  git -C "$top" fetch origin "$target" && git -C "$top" merge "origin/$target"
-EOF
+    printf 'To update: git -C %q %s %q\n' "$top" "$integrate" "origin/$target" >&2
     refuse "Branch '$current_branch' is $behind commit(s) behind origin/$target"
   fi
 }
@@ -683,7 +695,7 @@ cmd_cleanup() {
   default_branch="$(query_remote_default_branch "$main_repo" || resolve_default_branch "$main_repo" || true)"
   [[ -n "$default_branch" ]] || refuse "Could not determine remote default branch; cannot verify commits"
 
-  if ! git -C "$main_repo" fetch -q origin "refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
+  if ! git -C "$main_repo" fetch -q origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
     refuse "Failed to fetch origin/$default_branch; cannot verify commits are on remote"
   fi
 

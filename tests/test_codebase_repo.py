@@ -156,6 +156,18 @@ class RepoShTestCase(unittest.TestCase):
         res2 = repo_sh("sync", str(repo))
         self.assertEqual(res2.returncode, 2)
 
+    def test_sync_refusal_still_fetches_and_shows_how_to_read_latest(self):
+        repo = self._clone_main()
+        (repo / "README.md").write_text("dirty\n")
+        self._commit_file(self.seed, "README.md", "v2\n", "second commit")
+        git(self.seed, "push", "origin", "main")
+
+        res = repo_sh("sync", str(repo))
+        self.assertEqual(res.returncode, 2)
+        self.assertIn(f"git -C {repo} show origin/main:<path>", res.stderr)
+        self.assertEqual(git(repo, "show", "origin/main:README.md").stdout, "v2\n")
+        self.assertEqual((repo / "README.md").read_text(), "dirty\n")
+
     def test_sync_recovers_pushed_branch_and_refuses_unpushed(self):
         repo = self._clone_main()
         git(repo, "checkout", "-b", "feat/pushed")
@@ -249,6 +261,18 @@ class RepoShTestCase(unittest.TestCase):
             "refs/heads/review/pr-42",
         )
 
+    def test_worktree_existing_remote_branch_after_force_push(self):
+        repo = self._clone_main()
+        git(self.seed, "checkout", "-b", "feat/rewritten")
+        self._commit_file(self.seed, "r.txt", "old\n", "old")
+        git(self.seed, "push", "-u", "origin", "feat/rewritten")
+        git(repo, "fetch", "origin", "feat/rewritten:refs/remotes/origin/feat/rewritten")
+        git(self.seed, "commit", "--amend", "-m", "rewritten")
+        git(self.seed, "push", "--force", "origin", "feat/rewritten")
+
+        wt = self._worktree(repo, "feat/rewritten")
+        self.assertEqual(git(wt, "rev-parse", "HEAD").stdout, git(self.seed, "rev-parse", "HEAD").stdout)
+
     def test_worktree_continues_from_latest_remote_when_main_dirty(self):
         repo = self._clone_main()
         (repo / "README.md").write_text("dirty main\n")
@@ -284,8 +308,14 @@ class RepoShTestCase(unittest.TestCase):
         fail = repo_sh("preflight", str(wt))
         self.assertEqual(fail.returncode, 2)
         self.assertIn("1 ahead, 1 behind", fail.stdout)
-        self.assertIn("Rebase:", fail.stderr)
-        self.assertIn("Merge:", fail.stderr)
+        self.assertIn(f"git -C {wt} rebase origin/main", fail.stderr)
+
+        # Once the branch is on origin, a rebase would need a force-push.
+        git(wt, "push", "-u", "origin", "HEAD")
+        published = repo_sh("preflight", str(wt))
+        self.assertEqual(published.returncode, 2)
+        self.assertIn(f"git -C {wt} merge origin/main", published.stderr)
+        self.assertNotIn("rebase", published.stderr)
 
         git(wt, "fetch", "origin", "main")
         git(wt, "merge", "--no-edit", "origin/main")
@@ -313,6 +343,35 @@ class RepoShTestCase(unittest.TestCase):
         behind = repo_sh("preflight", str(wt), "base-feature")
         self.assertEqual(behind.returncode, 2)
         self.assertIn("1 behind", behind.stdout)
+
+    def test_preflight_force_pushed_target(self):
+        repo = self._clone_main()
+        git(self.seed, "checkout", "-b", "parent")
+        self._commit_file(self.seed, "p.txt", "p\n", "parent")
+        git(self.seed, "push", "-u", "origin", "parent")
+        git(repo, "fetch", "origin", "parent:refs/remotes/origin/parent")
+        git(self.seed, "commit", "--amend", "-m", "parent rewritten")
+        git(self.seed, "push", "--force", "origin", "parent")
+
+        wt = self._worktree(repo, "feat/child")
+        git(wt, "fetch", "origin", "parent")
+        git(wt, "reset", "--hard", "FETCH_HEAD")
+        self._commit_file(wt, "c.txt", "c\n", "child")
+
+        res = repo_sh("preflight", str(wt), "parent")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("1 ahead, 0 behind", res.stdout)
+
+    def test_preflight_escapes_branch_name_in_printed_command(self):
+        repo = self._clone_main()
+        wt = self._worktree(repo, "feat/child")
+        git(self.seed, "checkout", "-b", "x$(id)")
+        self._commit_file(self.seed, "x.txt", "x\n", "target advances")
+        git(self.seed, "push", "origin", "x$(id)")
+
+        res = repo_sh("preflight", str(wt), "x$(id)")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn(r"rebase origin/x\$\(id\)", res.stderr)
 
     def test_preflight_shallow_clone_reports_accurate_behind_count(self):
         # Create an explicitly shallow clone (--depth 1)
@@ -477,6 +536,12 @@ class RepoShTestCase(unittest.TestCase):
                 "GIT_CONFIG_VALUE_3": gl_url,
             }
         )
+
+        fail_bin = self._write_fake_bin("glab", "echo 'tls: failed to verify certificate' >&2; exit 1\n")
+        fail_env = dict(env_base, PATH=f"{fail_bin}:{env_base['PATH']}")
+        fail = repo_sh("cleanup", str(wt), env=fail_env)
+        self.assertEqual(fail.returncode, 2)
+        self.assertIn("tls: failed to verify certificate", fail.stderr)
 
         ok_bin = self._write_fake_bin("glab", f'printf \'[{{"sha":"{sha}"}}]\'\n')
         ok_env = dict(env_base, PATH=f"{ok_bin}:{env_base['PATH']}")
