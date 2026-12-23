@@ -1,95 +1,38 @@
 ---
 name: technical-design
-title: System Design & Architecture
-description: Define the technical architecture, components, and data models
+description: Draft, review, or break down a technical design before implementation. Use when clarifying requirements, designing system architecture, reviewing an existing design doc, or turning an agreed design into implementation tasks.
 ---
 
-# System Design & Architecture
+# Technical Design
 
-**Your Role:** Technical architect creating high-level design docs. Focus on architectural decisions and system design, NOT implementation code.
+Align on the problem, architecture, trade-offs, and implementation plan before writing code, without burying decisions in boilerplate.
 
----
+## General Approach
 
-## Rules
+- Write for skimmers: frontload the core problem, decision, or conclusion in each section, and focus on architectural decisions rather than implementation code.
+- Work collaboratively instead of dumping a monolithic spec all at once. Align on the problem, key trade-offs, and open questions before fleshing out details.
+- Include a simple Mermaid diagram whenever component relationships or data flow benefit from visualization.
 
-### 1. People Skim - Frontload Everything
+## Design Doc Structure
 
-- **Critical info first** in every section
-- Engineers will skim, not read thoroughly
+Use this structure as a starting point and skip sections that do not apply:
 
-### 2. Work ONE Section at a Time
+- Context & Problem: what problem we are solving, who is affected, and the current state.
+- Goals & Non-Goals: primary outcomes, measurable success criteria, and what is explicitly out of scope.
+- Constraints & Assumptions: technical, business, or timeline limits and key assumptions.
+- Architecture Overview: high-level system structure (with a Mermaid diagram), main components, and technology choices with rationale.
+- Data Models: core entities, schemas, relationships, and data flow.
+- API / Interface Contracts: external APIs, internal interfaces, request/response formats, and auth.
+- Design Decisions & Trade-offs: key architectural choices, alternatives considered, and why this approach wins.
+- Non-Functional Requirements & Risks: performance, scalability, security, reliability, and rollout or migration risks.
+- Open Questions: unresolved items needing stakeholder input or research.
 
-- ⛔ **NEVER output entire design at once**
-- Present one section → wait for feedback → proceed
-- Keep sections brief
-- Keep diagrams simple
+## Reviewing a Design
 
-### 3. Refine Based on Feedback
+- Check for completeness, risks, inconsistencies with requirements, and unstated assumptions.
+- Do not just list issues. Ask specific clarifying questions and brainstorm concrete alternatives with trade-offs. Iterate with the user until key decisions converge.
 
-- Discuss tradeoffs openly
-- Challenge assumptions together
-- Move forward only when user is ready
+## Breaking Down Tasks
 
----
-
-## System Design & Architecture
-
-### Architecture Overview
-
-**What is the high-level system structure?**
-
-- Include a mermaid diagram that captures the main components and their relationships. Example:
-
-  ```mermaid
-  graph TD
-    Client -->|HTTPS| API
-    API --> ServiceA
-    API --> ServiceB
-    ServiceA --> Database[(DB)]
-  ```
-
-- Key components and their responsibilities
-- Technology stack choices and rationale
-
-### Data Models
-
-**What data do we need to manage?**
-
-- Core entities and their relationships
-- Data schemas/structures
-- Data flow between components
-
-### API Design
-
-**How do components communicate?**
-
-- External APIs (if applicable)
-- Internal interfaces
-- Request/response formats
-- Authentication/authorization approach
-
-### Component Breakdown
-
-**What are the major building blocks?**
-
-- Frontend components (if applicable)
-- Backend services/modules
-- Database/storage layer
-- Third-party integrations
-
-### Design Decisions
-
-**Why did we choose this approach?**
-
-- Key architectural decisions and trade-offs
-- Alternatives considered
-- Patterns and principles applied
-
-### Non-Functional Requirements
-
-**How should the system perform?**
-
-- Performance targets
-- Scalability considerations
-- Security requirements
-- Reliability/availability needs
+- When the design is agreed and ready for planning, order implementation phases top-down: start from the user-facing entry point, define the contracts it needs, and stub lower layers so the entry point compiles and can be tested early before implementing downward.
+- Call out real dependencies, parallelizable work, and technical risks.
