@@ -26,10 +26,10 @@ Use [`scripts/repo.sh`](./scripts/repo.sh) for repository lifecycle operations (
 
 ## Workflows
 
-- **Reading a repository:** Clone if missing (`scripts/repo.sh clone <url>`), run `scripts/repo.sh sync codebases/<repo>` before reading (a bare `git fetch` does not update working files), then inspect inside `codebases/<repo>/`.
-- **Making changes:** Clone if missing, create a worktree with `WT="$(scripts/repo.sh worktree codebases/<repo> <branch>)"` (works for new or existing remote branches), make and test changes inside `"$WT"`, and push with an explicit upstream (`git -C "$WT" push -u origin HEAD`). Never push directly to the default branch or commit onto someone else's feature branch without confirmation.
-- **Checking freshness:** Before opening a PR or reporting ready, run `scripts/repo.sh preflight "$WT" [target-branch]`. If behind, rebase or merge the target branch in `"$WT"`, re-test, push, and re-run `preflight`.
-- **Cleaning up:** From outside `"$WT"`, run `scripts/repo.sh cleanup "$WT"`. If work will continue in a later session, keep the worktree and report its path and branch to the user.
-- **Auditing checkouts:** Run `scripts/repo.sh status codebases` to spot dirty main checkouts or forgotten worktrees.
+- Reading a repository: clone if missing (`scripts/repo.sh clone <url>`), run `scripts/repo.sh sync codebases/<repo>` before reading (a bare `git fetch` does not update working files), then inspect inside `codebases/<repo>/`.
+- Making changes: clone if missing, create a worktree with `WT="$(scripts/repo.sh worktree codebases/<repo> <branch>)"` (works for new or existing remote branches), make and test changes inside `"$WT"`, and push with an explicit upstream (`git -C "$WT" push -u origin HEAD`). Never push directly to the default branch or commit onto someone else's feature branch without confirmation.
+- Checking freshness: before opening a PR or reporting ready, run `scripts/repo.sh preflight "$WT" [target-branch]`. If behind, rebase or merge the target branch in `"$WT"`, re-test, push, and re-run `preflight`.
+- Cleaning up: from outside `"$WT"`, run `scripts/repo.sh cleanup "$WT"`. If work will continue in a later session, keep the worktree and report its path and branch to the user.
+- Auditing checkouts: run `scripts/repo.sh status codebases` to spot dirty main checkouts or forgotten worktrees.
 
 Keep notes, plans, and investigation files out of `codebases/`; use `workspace-management` instead.
