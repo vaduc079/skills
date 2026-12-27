@@ -1,6 +1,6 @@
 ---
 name: catch-up
-description: Check whether an old session, task, branch, PR, or workspace is still needed, then either drop and clean it up or bring it up to date and summarize it. Use when the user says "catch up", "catch me up", or asks where an old task stands.
+description: Use when the user says "catch up", "catch me up", or asks where an old task stands.
 ---
 
 # Catch Up
