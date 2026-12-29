@@ -676,8 +676,30 @@ class RepoShTestCase(unittest.TestCase):
         self.assertEqual(fail.returncode, 2)
         self.assertIn("tls: failed to verify certificate", fail.stderr)
 
-        ok_bin = self._write_fake_bin("glab", f'printf \'[{{"sha":"{sha}"}}]\'\n')
-        ok_env = dict(env_base, PATH=f"{ok_bin}:{env_base['PATH']}")
+        error_bin = self._write_fake_bin("glab", "echo '{\"message\":\"403 Forbidden\"}'\n")
+        error_env = dict(env_base, PATH=f"{error_bin}:{env_base['PATH']}")
+        error = repo_sh("cleanup", str(wt), env=error_env)
+        self.assertEqual(error.returncode, 2)
+        self.assertNotIn("unexpected failure", error.stderr)
+
+        # A suggestion applied on GitLab puts the merged head one commit ahead of the worktree.
+        # Commit it in the seed clone so that only the remote has it, and turn off lazy fetching,
+        # which would otherwise download it even if the script did not.
+        mr_ref = "refs/merge-requests/1/head"
+        git(wt, "push", str(self.remote), f"HEAD:{mr_ref}")
+        git(self.seed, "fetch", "origin", mr_ref)
+        git(self.seed, "checkout", "--detach", "FETCH_HEAD")
+        merged_sha = self._commit_file(self.seed, "gl.txt", "suggested\n", "apply suggestion")
+        git(self.seed, "push", "origin", f"HEAD:{mr_ref}")
+        ok_bin = self._write_fake_bin("glab", f'printf \'[{{"sha":"{merged_sha}"}}]\'\n')
+        ok_env = dict(env_base, PATH=f"{ok_bin}:{env_base['PATH']}", GIT_NO_LAZY_FETCH="1")
+
+        # Unpushed commit that the merged MR does not contain -> must refuse
+        self._commit_file(wt, "local.txt", "unpushed\n", "unpushed commit")
+        self.assertEqual(repo_sh("cleanup", str(wt), env=ok_env).returncode, 2)
+        self.assertTrue(wt.exists())
+
+        git(wt, "reset", "--hard", sha)
         res = repo_sh("cleanup", str(wt), env=ok_env)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertFalse(wt.exists())

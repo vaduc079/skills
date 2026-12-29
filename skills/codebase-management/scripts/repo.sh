@@ -161,8 +161,8 @@ Usage: repo.sh cleanup <worktree>
 
 Remove a temporary worktree, delete its local branch, and prune stale worktree metadata.
 Run from outside <worktree>. Deletes only when commits are confirmed on remote (reachable
-from remote default branch, exact match on same-named remote branch, or merged PR/MR via
-gh/glab when available). Fails closed on any git or CLI error.
+from remote default branch, exact match on same-named remote branch, or included in a merged
+PR/MR via gh/glab when available). Fails closed on any git or CLI error.
 
 Refuses (exit 2) when:
   - <worktree> is a main checkout.
@@ -372,17 +372,15 @@ is_merged_on_host() {
   host="${parsed%% *}"
   repo_path="${parsed#* }"
 
+  local merged_shas
   case "$host" in
     github.com|*.github.com|*github*)
       command -v gh >/dev/null 2>&1 || return 1
-      local oids
       if [[ -n "$branch" ]]; then
-        oids="$(gh pr list --repo "${host}/${repo_path}" --state merged --head "$branch" --json headRefOid --jq '.[].headRefOid')" || return 1
+        merged_shas="$(gh pr list --repo "${host}/${repo_path}" --state merged --head "$branch" --json headRefOid --jq '.[].headRefOid')" || return 1
       else
-        oids="$(gh pr list --repo "${host}/${repo_path}" --state merged --search "$sha" --json headRefOid --jq '.[].headRefOid')" || return 1
+        merged_shas="$(gh pr list --repo "${host}/${repo_path}" --state merged --search "$sha" --json headRefOid --jq '.[].headRefOid')" || return 1
       fi
-      printf '%s\n' "$oids" | grep -Fxq "$sha"
-      return $?
       ;;
     gitlab.com|*.gitlab.com|*gitlab*)
       command -v glab >/dev/null 2>&1 || return 1
@@ -394,24 +392,39 @@ is_merged_on_host() {
         endpoint="projects/${encoded_path}/merge_requests?state=merged"
       fi
       json="$(GITLAB_HOST="$host" glab api "$endpoint")" || return 1
+      # `|| exit 1` keeps bash 3.2 from firing the ERR trap inside the substitution.
       if command -v jq >/dev/null 2>&1; then
-        printf '%s' "$json" | jq -r '.[].sha // empty' 2>/dev/null | grep -Fxq "$sha"
-        return $?
+        merged_shas="$(printf '%s' "$json" | jq -r '.[].sha // empty' 2>/dev/null || exit 1)" || return 1
       elif command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$json" | python3 -c '
+        merged_shas="$(printf '%s' "$json" | python3 -c '
 import json, sys
-target = sys.argv[1]
-data = json.load(sys.stdin)
-sys.exit(0 if any(isinstance(mr, dict) and mr.get("sha") == target for mr in data) else 1)
-' "$sha" 2>/dev/null
-        return $?
+for mr in json.load(sys.stdin):
+    print(mr.get("sha") or "")
+' 2>/dev/null || exit 1)" || return 1
+      else
+        return 1
       fi
-      return 1
       ;;
     *)
       return 1
       ;;
   esac
+
+  if grep -Fxq "$sha" <<<"$merged_shas"; then
+    return 0
+  fi
+
+  # Commits added on the host (such as an applied suggestion) leave the worktree behind the
+  # merged head. That head can still be fetched by SHA after the branch is deleted.
+  [[ -n "$branch" ]] || return 1
+  local merged_sha
+  for merged_sha in $merged_shas; do
+    if git -C "$repo" fetch -q origin "$merged_sha" 2>/dev/null \
+      && git -C "$repo" merge-base --is-ancestor "$sha" "$merged_sha" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Returns 0 only when commits up to $sha are positively confirmed on the remote.
@@ -439,7 +452,7 @@ is_commit_on_remote() {
     fi
   fi
 
-  # 3. Merged PR/MR on remote host whose head is this exact commit (squash merges).
+  # 3. Merged PR/MR on remote host whose head is or contains this commit (squash merges).
   if is_merged_on_host "$repo" "$branch" "$sha"; then
     return 0
   fi
