@@ -396,7 +396,7 @@ is_merged_on_host() {
       if command -v jq >/dev/null 2>&1; then
         merged_shas="$(printf '%s' "$json" | jq -r '.[].sha // empty' 2>/dev/null || exit 1)" || return 1
       elif command -v python3 >/dev/null 2>&1; then
-        merged_shas="$(printf '%s' "$json" | python3 -c '
+        merged_shas="$(printf '%s' "$json" | python3 -I -c '
 import json, sys
 for mr in json.load(sys.stdin):
     print(mr.get("sha") or "")
@@ -419,6 +419,7 @@ for mr in json.load(sys.stdin):
   [[ -n "$branch" ]] || return 1
   local merged_sha
   for merged_sha in $merged_shas; do
+    [[ "$merged_sha" =~ ^[0-9a-f]{40,64}$ ]] || continue
     if git -C "$repo" fetch -q origin "$merged_sha" 2>/dev/null \
       && git -C "$repo" merge-base --is-ancestor "$sha" "$merged_sha" 2>/dev/null; then
       return 0
