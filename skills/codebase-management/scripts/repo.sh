@@ -27,6 +27,7 @@ Commands:
   clone <url> [name-or-path]      Clone into codebases/<name> (prints repo path to stdout)
   sync <repo>                     Fetch and fast-forward a main checkout to the remote default branch
   worktree <repo> <branch>        Create a temporary worktree under codebases/worktrees/ (prints path to stdout)
+  install-deps <worktree>         Install npm dependencies, reusing an earlier install if possible
   preflight <worktree> [target]   Check working tree cleanliness and ahead/behind status vs target branch
   cleanup <worktree>              Remove a worktree and its local branch once commits are safe on remote
   status [codebases-dir]          Read-only audit of main checkouts and active/prunable worktrees
@@ -40,6 +41,7 @@ Exit codes:
 Typical change workflow:
   repo.sh clone <url>
   WT="$(repo.sh worktree codebases/<repo> <branch>)"
+  repo.sh install-deps "$WT"       # npm repositories only
   # edit, test, and commit inside "$WT"
   git -C "$WT" push -u origin HEAD
   repo.sh preflight "$WT" [target-branch]
@@ -114,6 +116,24 @@ Refuses (exit 2) when:
 
 Example:
   WT="$(repo.sh worktree codebases/my-service feat/fix-login)"
+EOF
+      ;;
+    install-deps)
+      cat <<'EOF'
+Usage: repo.sh install-deps <worktree>
+
+Install npm dependencies. The first install runs 'npm ci' and keeps a copy in
+<codebases>/.node-modules/. Later worktrees with the same dependencies, npm settings and
+Node version clone that copy in seconds (macOS only).
+
+Always runs 'npm ci' for repositories with workspaces or install scripts. Do not use it if a
+dependency's install script reads project files.
+
+Refuses (exit 2) when:
+  - node_modules already exists.
+
+Example:
+  repo.sh install-deps "$WT"
 EOF
       ;;
     preflight)
@@ -219,11 +239,40 @@ require_clean() {
   fi
 }
 
+# Lists the default branch and the given branches in one call, because connecting is slow.
+list_remote() {
+  local repo="$1"
+  shift
+  git -C "$repo" ls-remote --symref origin HEAD "$@"
+}
+
+# The listed_* helpers read list_remote output on stdin, and print nothing if there is no match.
+listed_sha() {
+  awk -v ref="refs/heads/$1" '$1 != "ref:" && $2 == ref { print $1; exit }'
+}
+
+listed_head_sha() {
+  awk '$2 == "HEAD" { print $1; exit }'
+}
+
+# Skips the fetch if the tracking ref is already on the commit that origin listed.
+fetch_branch_if_moved() {
+  local repo="$1" branch="$2" remote_sha="$3"
+  local tracked_sha
+  tracked_sha="$(git -C "$repo" rev-parse --verify --quiet "refs/remotes/origin/$branch" || true)"
+  [[ -n "$remote_sha" && "$tracked_sha" == "$remote_sha" ]] && return 0
+  git -C "$repo" fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >&2
+}
+
 query_remote_default_branch() {
   local repo="$1"
   local symref
-  symref="$(git -C "$repo" ls-remote --symref origin HEAD 2>/dev/null)" || return 1
-  printf '%s\n' "$symref" | awk '
+  symref="$(list_remote "$repo" 2>/dev/null)" || return 1
+  listed_default_branch <<<"$symref"
+}
+
+listed_default_branch() {
+  awk '
     $1 == "ref:" && $3 == "HEAD" && index($2, "refs/heads/") == 1 {
       print substr($2, 12)
       exit
@@ -457,31 +506,35 @@ cmd_sync() {
   top="$(require_checkout "$1")"
   is_main_checkout "$top" || refuse "sync must be run on a main checkout, not a worktree: $top"
 
-  # Detect remote default branch up front so single-branch clones survive a default-branch rename.
-  local remote_default
-  remote_default="$(query_remote_default_branch "$top" || true)"
+  # List and fetch at the same time.
+  local listing_file remote_listing fetched=true
+  listing_file="$(mktemp "${TMPDIR:-/tmp}/repo-sh.XXXXXX")"
+  list_remote "$top" >"$listing_file" 2>/dev/null &
+  local listing_pid=$!
+  git -C "$top" fetch --prune origin >&2 || fetched=false
+  wait "$listing_pid" || true
+  remote_listing="$(<"$listing_file")"
+  rm -f "$listing_file"
+
+  local remote_default default_branch
+  remote_default="$(listed_default_branch <<<"$remote_listing")"
   if [[ -n "$remote_default" ]]; then
     sync_single_branch_refspec "$top" "$remote_default"
-  fi
-
-  if ! git -C "$top" fetch --prune origin >&2; then
+    default_branch="$remote_default"
+  elif [[ "$fetched" == true ]]; then
+    # The local origin/HEAD can be out of date.
+    git -C "$top" remote set-head origin --auto >/dev/null 2>&1 || true
+    default_branch="$(resolve_default_branch "$top")" \
+      || refuse "Could not determine remote default branch for: $top"
+  else
     refuse "Failed to fetch from origin: $top"
   fi
 
-  git -C "$top" remote set-head origin --auto >/dev/null 2>&1 || true
-
-  local default_branch
-  if [[ -n "$remote_default" ]]; then
-    default_branch="$remote_default"
-  else
-    default_branch="$(resolve_default_branch "$top")" \
-      || refuse "Could not determine remote default branch for: $top"
-  fi
-
-  if ! git -C "$top" fetch origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
+  # Needed when a single-branch clone's old default branch is gone from origin.
+  if ! fetch_branch_if_moved "$top" "$default_branch" "$(listed_head_sha <<<"$remote_listing")"; then
     refuse "Failed to fetch origin/$default_branch for: $top"
   fi
-  git -C "$top" remote set-head origin --auto >/dev/null 2>&1 || true
+  git -C "$top" remote set-head origin "$default_branch" >/dev/null 2>&1 || true
 
   # Fetch first so git show can read the latest commit even if the checkout is dirty.
   # Escape paths and branch names with %q because they can contain shell metacharacters.
@@ -540,10 +593,20 @@ cmd_worktree() {
   is_main_checkout "$top" || refuse "worktree must be run against a main checkout, not a worktree: $top"
   git check-ref-format --branch "$branch" >/dev/null 2>&1 || die_usage "Invalid branch name: $branch"
 
+  # List while the sync runs.
+  local listing_file remote_listing
+  listing_file="$(mktemp "${TMPDIR:-/tmp}/repo-sh.XXXXXX")"
+  list_remote "$top" "refs/heads/$branch" >"$listing_file" &
+  local listing_pid=$!
+
   # Try syncing main checkout first; if it refuses, continue using remote refs directly.
   if ! ( cmd_sync "$top" ) >&2; then
     echo "warning: could not sync main checkout ($top); continuing from remote" >&2
   fi
+  local listed=true
+  wait "$listing_pid" || listed=false
+  remote_listing="$(<"$listing_file")"
+  rm -f "$listing_file"
 
   if git -C "$top" show-ref --verify --quiet "refs/heads/$branch"; then
     local existing_wt
@@ -554,13 +617,9 @@ cmd_worktree() {
     refuse "Local branch '$branch' already exists in: $top"
   fi
 
-  local remote_branch_out remote_branch_exists=false
-  if ! remote_branch_out="$(git -C "$top" ls-remote --heads origin "refs/heads/$branch")"; then
-    refuse "Failed to contact origin for: $top"
-  fi
-  if printf '%s\n' "$remote_branch_out" | awk -v ref="refs/heads/$branch" '$2 == ref { found=1 } END { exit(found ? 0 : 1) }'; then
-    remote_branch_exists=true
-  fi
+  [[ "$listed" == true ]] || refuse "Failed to contact origin for: $top"
+  local remote_branch_sha
+  remote_branch_sha="$(listed_sha "$branch" <<<"$remote_listing")"
 
   local codebases_dir repo_name slug ts wt_dir wt_path suffix
   codebases_dir="$(dirname "$top")"
@@ -577,8 +636,8 @@ cmd_worktree() {
     suffix=$((suffix + 1))
   done
 
-  if [[ "$remote_branch_exists" == true ]]; then
-    if ! git -C "$top" fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >&2; then
+  if [[ -n "$remote_branch_sha" ]]; then
+    if ! fetch_branch_if_moved "$top" "$branch" "$remote_branch_sha"; then
       refuse "Failed to fetch remote branch origin/$branch"
     fi
     git -C "$top" worktree add -b "$branch" --no-track "$wt_path" "refs/remotes/origin/$branch" >&2
@@ -587,9 +646,10 @@ cmd_worktree() {
     git -C "$wt_path" config "branch.${branch}.merge" "refs/heads/${branch}"
   else
     local default_branch
-    default_branch="$(query_remote_default_branch "$top" || resolve_default_branch "$top" || true)"
+    default_branch="$(listed_default_branch <<<"$remote_listing")"
+    [[ -n "$default_branch" ]] || default_branch="$(resolve_default_branch "$top" || true)"
     [[ -n "$default_branch" ]] || refuse "Could not determine remote default branch for: $top"
-    if ! git -C "$top" fetch origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
+    if ! fetch_branch_if_moved "$top" "$default_branch" "$(listed_head_sha <<<"$remote_listing")"; then
       refuse "Failed to fetch origin/$default_branch"
     fi
     # --no-track prevents a bare `git push` from targeting the default branch.
@@ -599,6 +659,71 @@ cmd_worktree() {
   canon_dir "$wt_path"
 }
 
+# Copy-on-write clone of a whole directory: all or nothing, and much faster than `cp -cR`,
+# which works file by file. Fails if the target exists or the system is not macOS.
+clone_dir() {
+  # -I: do not import modules from the repository.
+  python3 -I -c '
+import ctypes, os, sys
+source, target = map(os.fsencode, sys.argv[1:])
+sys.exit(ctypes.CDLL(None).clonefile(source, target, 0) != 0)
+' "$1" "$2" 2>/dev/null
+}
+
+cmd_install_deps() {
+  [[ $# -eq 1 ]] || die_usage "install-deps requires <worktree>"
+  local top
+  top="$(require_checkout "$1")"
+  [[ -f "$top/package-lock.json" ]] || die_usage "install-deps supports npm only, and there is no package-lock.json in: $top"
+  if [[ -e "$top/node_modules" || -L "$top/node_modules" ]]; then
+    refuse "node_modules already exists in: $top"
+  fi
+  cd "$top"
+
+  # Workspaces and install scripts can write outside the root node_modules.
+  local is_cloneable
+  is_cloneable="$(node -p '
+    const { workspaces, scripts = {} } = JSON.parse(fs.readFileSync("package.json", "utf8"));
+    !workspaces && !scripts.preinstall && !scripts.install && !scripts.postinstall
+  ')"
+  if [[ "$is_cloneable" != true ]]; then
+    npm ci --no-audit >&2
+    echo "Installed with npm ci (workspaces or install scripts, so no copy is kept)"
+    return 0
+  fi
+
+  # Not inside .git, where agent sandboxes can rename symlinks.
+  local store inputs kept
+  store="$(dirname "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")/.node-modules"
+  # What decides the result of `npm ci`.
+  inputs="$(
+    {
+      node -p 'process.version + process.arch'
+      npm config get omit ignore-scripts
+      git show HEAD:.npmrc 2>/dev/null || true # The working copy can hold credentials.
+      cat package.json package-lock.json
+    } | git hash-object --stdin
+  )"
+  kept="$store/$inputs"
+
+  if clone_dir "$kept" "$top/node_modules"; then
+    touch "$kept"
+    npm run --silent --if-present prepare >&2 # `npm ci` runs this too.
+    echo "Cloned node_modules from $kept"
+    return 0
+  fi
+
+  npm ci --no-audit >&2
+  mkdir -p "$store"
+  # Remove copies unused for 14 days. Rename first, so a partial deletion is never reused.
+  find "$store" -mindepth 1 -maxdepth 1 -mtime +14 -exec sh -c 'mv "$1" "$1.old" && rm -rf "$1.old"' _ {} \; >&2
+  if clone_dir "$top/node_modules" "$kept"; then
+    echo "Installed with npm ci and kept a copy for other worktrees"
+  else
+    echo "Installed with npm ci"
+  fi
+}
+
 cmd_preflight() {
   [[ $# -ge 1 && $# -le 2 ]] || die_usage "preflight requires <worktree> [target-branch]"
   local top target
@@ -606,24 +731,30 @@ cmd_preflight() {
   require_clean "$top" "Worktree"
 
   if [[ $# -eq 2 ]]; then
-    target="$2"
-    git check-ref-format --branch "$target" >/dev/null 2>&1 || refuse "Invalid target branch name: $target"
-  else
-    target="$(query_remote_default_branch "$top" || resolve_default_branch "$top" || true)"
-    [[ -n "$target" ]] || refuse "Could not determine target default branch; freshness unknown"
+    git check-ref-format --branch "$2" >/dev/null 2>&1 || refuse "Invalid target branch name: $2"
   fi
 
-  # Verify target exists on remote so a stale local ref cannot pass after deletion.
-  local ls_out
-  if ! ls_out="$(git -C "$top" ls-remote --heads origin "refs/heads/$target")"; then
+  local current_branch remote_listing
+  current_branch="$(git -C "$top" symbolic-ref --short -q HEAD 2>/dev/null || echo "DETACHED")"
+  if ! remote_listing="$(list_remote "$top" "refs/heads/$current_branch" "refs/heads/${2:-$current_branch}")"; then
     refuse "Failed to contact origin; freshness unknown"
   fi
-  if ! printf '%s\n' "$ls_out" | awk -v ref="refs/heads/$target" '$2 == ref { found=1 } END { exit(found ? 0 : 1) }'; then
-    refuse "Target branch '$target' does not exist on origin"
+  local default_branch
+  default_branch="$(listed_default_branch <<<"$remote_listing")"
+  target="${2:-$default_branch}"
+  [[ -n "$target" ]] || refuse "Could not determine target default branch; freshness unknown"
+
+  # Verify target exists on remote so a stale local ref cannot pass after deletion.
+  local remote_target_sha
+  if [[ "$target" == "$default_branch" ]]; then
+    remote_target_sha="$(listed_head_sha <<<"$remote_listing")"
+  else
+    remote_target_sha="$(listed_sha "$target" <<<"$remote_listing")"
   fi
+  [[ -n "$remote_target_sha" ]] || refuse "Target branch '$target' does not exist on origin"
 
   local target_ref="refs/remotes/origin/$target"
-  if ! git -C "$top" fetch origin "+refs/heads/${target}:${target_ref}" >&2; then
+  if ! fetch_branch_if_moved "$top" "$target" "$remote_target_sha"; then
     refuse "Failed to fetch origin/$target; freshness unknown"
   fi
 
@@ -637,31 +768,28 @@ cmd_preflight() {
     fi
   fi
 
-  local counts behind ahead head_sha target_sha current_branch
+  local counts behind ahead head_sha target_sha
   counts="$(git -C "$top" rev-list --left-right --count "${target_ref}...HEAD")" \
     || refuse "Failed to compute ahead/behind counts"
   behind="$(printf '%s' "$counts" | awk '{ print $1 }')"
   ahead="$(printf '%s' "$counts" | awk '{ print $2 }')"
   head_sha="$(git -C "$top" rev-parse --short HEAD)"
   target_sha="$(git -C "$top" rev-parse --short "$target_ref")"
-  current_branch="$(git -C "$top" symbolic-ref --short -q HEAD 2>/dev/null || echo "DETACHED")"
 
   local push_status="unknown"
   # Default to merge because rewriting published commits can require a force-push.
   # Suggest rebase only when origin confirms the branch is absent.
   local integrate="merge"
   if [[ "$current_branch" != "DETACHED" ]]; then
-    local full_head remote_head_out remote_head_sha
+    local full_head remote_head_sha
     full_head="$(git -C "$top" rev-parse HEAD)"
-    if remote_head_out="$(git -C "$top" ls-remote --heads origin "refs/heads/$current_branch" 2>/dev/null)"; then
-      remote_head_sha="$(printf '%s\n' "$remote_head_out" | awk -v ref="refs/heads/$current_branch" '$2 == ref { print $1; exit }')"
-      if [[ -n "$remote_head_sha" && "$remote_head_sha" == "$full_head" ]]; then
-        push_status="pushed"
-      else
-        push_status="not pushed"
-      fi
-      [[ -n "$remote_head_sha" ]] || integrate="rebase"
+    remote_head_sha="$(listed_sha "$current_branch" <<<"$remote_listing")"
+    if [[ "$remote_head_sha" == "$full_head" ]]; then
+      push_status="pushed"
+    else
+      push_status="not pushed"
     fi
+    [[ -n "$remote_head_sha" ]] || integrate="rebase"
   fi
 
   echo "Source: $current_branch ($head_sha) [$push_status]"
@@ -691,11 +819,13 @@ cmd_cleanup() {
   main_repo="$(canon_dir "$common_dir/..")"
 
   # Always query remote so a renamed default branch never fools the safety check.
-  local default_branch
-  default_branch="$(query_remote_default_branch "$main_repo" || resolve_default_branch "$main_repo" || true)"
+  local remote_listing default_branch
+  remote_listing="$(list_remote "$main_repo" 2>/dev/null)" \
+    || refuse "Failed to contact origin; cannot verify commits are on remote"
+  default_branch="$(listed_default_branch <<<"$remote_listing")"
   [[ -n "$default_branch" ]] || refuse "Could not determine remote default branch; cannot verify commits"
 
-  if ! git -C "$main_repo" fetch -q origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" >&2; then
+  if ! fetch_branch_if_moved "$main_repo" "$default_branch" "$(listed_head_sha <<<"$remote_listing")"; then
     refuse "Failed to fetch origin/$default_branch; cannot verify commits are on remote"
   fi
 
@@ -848,7 +978,7 @@ main() {
   case "$cmd" in
     help)      help_command "${1:-}"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
-    clone|sync|worktree|preflight|cleanup|status)
+    clone|sync|worktree|install-deps|preflight|cleanup|status)
       CURRENT_CMD="$cmd"
       local arg
       for arg in "$@"; do
@@ -857,7 +987,7 @@ main() {
           -*) die_usage "Unknown option: $arg" ;;
         esac
       done
-      "cmd_${cmd}" "$@"
+      "cmd_${cmd//-/_}" "$@"
       ;;
     *)
       die_usage "Unknown command: $cmd"

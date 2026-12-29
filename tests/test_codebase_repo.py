@@ -7,7 +7,9 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -224,6 +226,28 @@ class RepoShTestCase(unittest.TestCase):
         old_main = git(repo, "show-ref", "--verify", "refs/heads/main", check=False)
         self.assertNotEqual(old_main.returncode, 0)
 
+    def test_sync_follows_renamed_default_branch_when_listing_fails(self):
+        clone = self.codebases / "full"
+        git(self.tmp, "clone", str(self.remote), str(clone))
+        git(self.seed, "checkout", "-b", "trunk")
+        self._commit_file(self.seed, "README.md", "v2\n", "trunk commit")
+        git(self.seed, "push", "origin", "trunk")
+        git(self.remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        fake_bin_dir = self._write_fake_bin(
+            "git", f'[[ "$*" != *ls-remote* ]] || exit 1\nexec "{shutil.which("git")}" "$@"\n'
+        )
+
+        res = repo_sh("sync", str(clone), env=base_git_env({"PATH": f"{fake_bin_dir}:{os.environ['PATH']}"}))
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual((clone / "README.md").read_text(), "v2\n")
+
+    def test_preflight_on_pushed_default_branch_says_pushed(self):
+        main = self._clone_main()
+        res = repo_sh("preflight", str(main))
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("Source: main", res.stdout)
+        self.assertIn("[pushed]", res.stdout)
+
     def test_sync_refuses_on_worktree(self):
         repo = self._clone_main()
         wt = self._worktree(repo, "feat/a")
@@ -285,6 +309,115 @@ class RepoShTestCase(unittest.TestCase):
         self.assertEqual((repo / "README.md").read_text(), "dirty main\n")
 
     # --- preflight ---
+
+    def _npm_worktrees(self, package_json: str, count: int = 2) -> tuple[list[Path], dict]:
+        """Worktrees of an npm repo, and an env whose fake npm logs each call."""
+        self._commit_file(self.seed, "package.json", package_json, "add package.json")
+        self._commit_file(self.seed, "package-lock.json", "{}\n", "add lockfile")
+        self._commit_file(self.seed, ".gitignore", "node_modules\n", "ignore node_modules")
+        git(self.seed, "push", "origin", "main")
+        main = self._clone_main()
+        worktrees = [self._worktree(main, f"feat/{i}") for i in range(count)]
+        fake_bin_dir = self._write_fake_bin(
+            "npm",
+            '[[ "$1" != config ]] || { echo "omit=${FAKE_OMIT:-}"; exit 0; }\n'
+            f'echo "$*" >>"{self.tmp}/npm.log"\n'
+            '[[ "$1" == ci ]] || exit 0\n'
+            '[[ -z "${NPM_FAILS:-}" ]] || { mkdir node_modules; exit 1; }\n'
+            "mkdir -p node_modules/.bin node_modules/tool\n"
+            "echo original >node_modules/tool/index.js\n"
+            "ln -s ../tool/index.js node_modules/.bin/tool\n",
+        )
+        env = base_git_env({"PATH": f"{fake_bin_dir}:{os.environ['PATH']}"})
+        return worktrees, env
+
+    def _npm_calls(self) -> list[str]:
+        return (self.tmp / "npm.log").read_text().splitlines()
+
+    @unittest.skipUnless(sys.platform == "darwin", "clones need APFS")
+    def test_install_deps_clones_kept_install_and_isolates_edits(self):
+        (first, second, third), env = self._npm_worktrees("{}\n", count=3)
+        for worktree in (first, second, third):
+            (worktree / "ctypes.py").write_text("raise SystemExit(1)\n")
+        for worktree in (first, second):
+            res = repo_sh("install-deps", str(worktree), env=env)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(self._npm_calls(), ["ci --no-audit", "run --silent --if-present prepare"])
+        self.assertEqual(os.readlink(second / "node_modules/.bin/tool"), "../tool/index.js")
+
+        (first / "node_modules/tool/index.js").write_text("edited\n")
+        (second / "node_modules/tool/index.js").write_text("edited\n")
+        self.assertEqual(repo_sh("install-deps", str(third), env=env).returncode, 0)
+        self.assertEqual((third / "node_modules/tool/index.js").read_text(), "original\n")
+
+        kept = list((self.codebases / ".node-modules").iterdir())
+        self.assertEqual(len(kept), 1)
+
+    def test_install_deps_reinstalls_when_package_files_change(self):
+        (first, second, third), env = self._npm_worktrees("{}\n", count=3)
+        (second / "package-lock.json").write_text('{"changed": true}\n')
+        (third / "package.json").write_text('{"changed": true}\n')
+        for worktree in (first, second, third):
+            self.assertEqual(repo_sh("install-deps", str(worktree), env=env).returncode, 0)
+        self.assertEqual(self._npm_calls(), ["ci --no-audit"] * 3)
+
+    def test_install_deps_reinstalls_when_node_or_npm_settings_change(self):
+        (first, second, third), env = self._npm_worktrees("{}\n", count=3)
+        self._write_fake_bin(
+            "node",
+            '[[ "$*" == *process.version* && -n "${FAKE_NODE:-}" ]] && { echo "$FAKE_NODE"; exit 0; }\n'
+            f'exec "{shutil.which("node")}" "$@"\n',
+        )
+        for worktree, changed in ((first, {}), (second, {"FAKE_NODE": "v0"}), (third, {"FAKE_OMIT": "dev"})):
+            res = repo_sh("install-deps", str(worktree), env={**env, **changed})
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(self._npm_calls(), ["ci --no-audit"] * 3)
+
+    @unittest.skipUnless(sys.platform == "darwin", "clones need APFS")
+    def test_install_deps_keeps_a_copy_that_is_still_used(self):
+        (first, second), env = self._npm_worktrees("{}\n")
+        self.assertEqual(repo_sh("install-deps", str(first), env=env).returncode, 0)
+        (kept,) = (self.codebases / ".node-modules").iterdir()
+        os.utime(kept, (0, 0))
+        self.assertEqual(repo_sh("install-deps", str(second), env=env).returncode, 0)
+        self.assertGreater(kept.stat().st_mtime, time.time() - 600)
+
+    def test_install_deps_never_clones_when_one_folder_is_not_the_whole_install(self):
+        for package_json in ('{"workspaces": ["a"]}\n', '{"scripts": {"postinstall": "patch-package"}}\n'):
+            with self.subTest(package_json):
+                self.setUp()
+                worktrees, env = self._npm_worktrees(package_json)
+                for worktree in worktrees:
+                    self.assertEqual(repo_sh("install-deps", str(worktree), env=env).returncode, 0)
+                self.assertEqual(self._npm_calls(), ["ci --no-audit"] * 2)
+                self.assertFalse((self.codebases / ".node-modules").exists())
+
+    def test_install_deps_failed_install_keeps_nothing(self):
+        (worktree, _), env = self._npm_worktrees("{}\n")
+        res = repo_sh("install-deps", str(worktree), env={**env, "NPM_FAILS": "1"})
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse((self.codebases / ".node-modules").exists())
+
+    def test_install_deps_refuses_existing_node_modules_and_rejects_other_repos(self):
+        (worktree, _), env = self._npm_worktrees("{}\n")
+        (worktree / "node_modules").symlink_to(self.tmp / "missing")
+        self.assertEqual(repo_sh("install-deps", str(worktree), env=env).returncode, 2)
+        (self.seed / "package-lock.json").unlink()
+        res = repo_sh("install-deps", str(self.seed), env=env)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("npm only", res.stderr)
+
+    def test_install_deps_removes_copies_unused_for_14_days(self):
+        (worktree, _), env = self._npm_worktrees("{}\n")
+        store = self.codebases / ".node-modules"
+        for name, days in (("stale", 16), ("recent", 2)):
+            (store / name).mkdir(parents=True)
+            then = time.time() - days * 86400
+            os.utime(store / name, (then, then))
+        self.assertEqual(repo_sh("install-deps", str(worktree), env=env).returncode, 0)
+        names = {path.name for path in store.iterdir()}
+        self.assertIn("recent", names)
+        self.assertFalse({"stale", "stale.old"} & names)
 
     def test_preflight_up_to_date_leaves_commits_and_files_untouched(self):
         repo = self._clone_main()
@@ -577,7 +710,7 @@ class RepoShTestCase(unittest.TestCase):
         self.assertEqual(top.returncode, 0, msg=top.stderr)
         self.assertIn("Exit codes:", top.stdout)
         self.assertIn("Typical change workflow:", top.stdout)
-        for cmd in ("clone", "sync", "worktree", "preflight", "cleanup", "status"):
+        for cmd in ("clone", "sync", "worktree", "install-deps", "preflight", "cleanup", "status"):
             self.assertIn(cmd, top.stdout)
 
             sub_flag = repo_sh(cmd, "--help")
